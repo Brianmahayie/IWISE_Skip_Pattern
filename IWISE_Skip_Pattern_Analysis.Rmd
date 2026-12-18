@@ -1,0 +1,836 @@
+---
+title: "IWISE Skip Pattern Analysis"
+author: "Brian Waters"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float:
+      collapsed: false
+    toc_depth: 2
+    theme: flatly
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE, cache = FALSE,
+  dev = "png", fig.path = "output/knitr_figures/", dpi = 300)
+dir.create("output/figures", recursive = TRUE, showWarnings = FALSE) # output folders for the saved figures and Excel tables
+dir.create("output/knitr_figures", recursive = TRUE, showWarnings = FALSE)
+```
+
+# Setup
+
+```{r packages}
+library(haven) # read Stata (.dta) files
+library(tidyverse) # data wrangling + ggplot2
+library(knitr) # tables
+library(kableExtra) # nicer-looking tables
+library(patchwork) # combine ggplot figures side by side
+library(ggrepel) # non-overlapping point labels on charts
+library(openxlsx) # write Excel supplementary tables
+library(survey) # survey-weighted regression
+```
+
+```{r helper-functions}
+# Formats a percentage to 2 decimals, or more decimals if needed so a very small percentage does not just display as "0.00"
+pct <- function(x, min_dp = 2) {
+  vapply(x, function(v) {
+    if (is.na(v)) return(NA_character_)
+    if (v == 0) return(formatC(0, format = "f", digits = min_dp))
+    formatC(v, format = "f", digits = max(min_dp, ceiling(-log10(abs(v)))))
+  }, character(1))
+}
+update_geom_defaults(ggrepel::GeomTextRepel, list(family = "serif")) # Times New Roman for repelled point labels
+update_geom_defaults("text", list(family = "serif")) # Times New Roman for figure text and annotations
+fmt_num <- function(x, digits) sub("-", "\u2212", formatC(x, format = "f", digits = digits)) # fixed decimals with a true minus sign
+rename_countries <- function(x) recode(x, "Congo Kinshasa" = "Democratic Republic of the Congo", "Ivory Coast" = "C\u00f4te d'Ivoire", "Laos" = "Lao People's Democratic Republic", "Gambia" = "The Gambia") # names as in the WISE Country Profiles (2026)
+# Region shapes, fills, outlines, and legend order shared by Figs 2, 3, and 4
+region_shapes <- c("Asia" = 21, "Europe, Northern America, and Australia" = 22,
+                   "Latin America and the Caribbean" = 24, "Middle East and North Africa" = 23,
+                   "Sub-Saharan Africa" = 25)
+region_fill <- c("Asia" = "#58D68D", "Europe, Northern America, and Australia" = "#5DADE2",
+                 "Latin America and the Caribbean" = "#F4D03F", "Middle East and North Africa" = "#EC7063",
+                 "Sub-Saharan Africa" = "#BB8FCE")
+region_outline <- c("Asia" = "#145A32", "Europe, Northern America, and Australia" = "#1B4F72",
+                    "Latin America and the Caribbean" = "#7D6608", "Middle East and North Africa" = "#78281F",
+                    "Sub-Saharan Africa" = "#4A235A")
+region_legend_order <- c("Europe, Northern America, and Australia", "Sub-Saharan Africa", "Asia",
+                         "Latin America and the Caribbean", "Middle East and North Africa")
+region_legend <- list(
+  scale_shape_manual(values = region_shapes, limits = region_legend_order),
+  scale_fill_manual(values = region_fill, limits = region_legend_order),
+  scale_colour_manual(values = region_outline, limits = region_legend_order),
+  guides(shape = guide_legend(ncol = 3, byrow = TRUE), fill = guide_legend(ncol = 3, byrow = TRUE),
+         colour = guide_legend(ncol = 3, byrow = TRUE))
+)
+```
+
+## Import and clean the data
+
+```{r data-prep}
+gwp_raw <- read_dta("IWISE_022026_working_dataset_20260415.dta")
+gwp_data <- gwp_raw %>%
+  select(country, starts_with("iwise_"), -ends_with("_imp"), wgt, YEAR_CALENDAR, globalregion, strata, psu) %>%
+  rename_with(~ str_to_title(str_remove(., "iwise_")), starts_with("iwise_")) %>%
+  mutate(
+    Region = as.character(as_factor(globalregion)),
+    Region = case_when(
+      Region == "Latin America" ~ "Latin America and the Caribbean",
+      Region %in% c("Europe", "North America", "Australia") ~ "Europe, Northern America, and Australia",
+      TRUE ~ Region
+    ),
+    Country = rename_countries(as.character(as_factor(country))),
+    Country = as.factor(if_else(Country == "Palestine", paste0("Palestine (", YEAR_CALENDAR, ")"), Country))
+  ) %>%
+  zap_labels() %>%
+  zap_label() %>%
+  mutate(
+    IWISE_Total = rowSums(across(Worry:Shame)),
+    IWISE_Category = cut(IWISE_Total, breaks = c(-Inf, 2, 11, 23, 36),
+                         labels = c("No-to-Marginal", "Low", "Moderate", "High"))
+  ) %>%
+  select(Region, Country, IWISE_Total, IWISE_Category, Worry:Shame, wgt, YEAR_CALENDAR, strata, psu)
+# Drop respondents with any missing item responses
+base_data <- gwp_data %>% na.omit()
+```
+
+## Define the skip pattern
+
+The four items selected for the skip pattern (Interrupt, Worry, Angry, Plans) are hard-coded here; how they were chosen is shown in the Item Selection section below.
+
+```{r skip-pattern}
+skip_vars <- c("Interrupt", "Worry", "Angry", "Plans")
+base_data <- base_data %>%
+  mutate(
+    # A respondent meets the skip criteria if they answered Never (0) to all four skip-pattern items
+    skip_condition = if_all(all_of(skip_vars), ~ .x == 0),
+    # Under the skip pattern, a respondent who meets the criteria is assigned a score of 0
+    IWISE_Total_SkipLogic = if_else(skip_condition, 0, IWISE_Total),
+    SkipLogic_Category = cut(IWISE_Total_SkipLogic, breaks = c(-Inf, 2, 11, 23, 36),
+                             labels = c("No-to-Marginal", "Low", "Moderate", "High")),
+    # Misclassified: observed low, moderate, or high WI, but assigned no-to-marginal by the skip pattern
+    misclassified = IWISE_Category != "No-to-Marginal" & skip_condition
+  )
+```
+
+## Time-savings constants
+
+```{r time-constants}
+SEC_PER_ITEM <- 15 # seconds to administer one item
+FULL_ITEMS <- 12 # items in the full IWISE module
+FULL_TIME_S <- FULL_ITEMS * SEC_PER_ITEM # seconds to administer the full module
+SKIPPED_ITEMS <- FULL_ITEMS - length(skip_vars) # items skipped by a respondent who meets the skip criteria
+SAVED_PER_TRIGGER_S <- SKIPPED_ITEMS * SEC_PER_ITEM # seconds saved per respondent who meets the skip criteria
+items <- c("Interrupt","Worry","Angry","Plans","Clothes","Food","Hands","Body","Drink","Sleep","None","Shame")
+```
+
+# Item Selection
+
+Find the smallest set of IWISE items that works as a skip pattern with misclassification below 1%.
+
+## Exhaustive search over all item combinations
+
+Misclassification rate for every possible subset of the 12 items (4,095 subsets, size 1 to 12), as if that subset were the skip pattern.
+
+```{r exhaustive-search}
+# TRUE/FALSE matrix: did each respondent answer Never (0) to each item
+never_matrix <- sapply(items, function(item_name) base_data[[item_name]] == 0)
+# TRUE for each respondent who answered Never to every item in item_set
+qualifies <- function(item_set) rowSums(never_matrix[, item_set, drop = FALSE]) == length(item_set)
+ntm <- base_data$IWISE_Total <= 2 # observed no-to-marginal
+# Weighted misclassification rate if item_set were used as the skip pattern: the % of the total sample who would be wrongly assigned No-to-Marginal
+misclassification_rate <- function(item_set) sum(base_data$wgt[qualifies(item_set) & !ntm]) / sum(base_data$wgt) * 100
+# Weighted specificity: % of the truly No-to-Marginal population that the skip pattern correctly routes early
+specificity_rate <- function(item_set) sum(base_data$wgt[qualifies(item_set) & ntm]) / sum(base_data$wgt[ntm]) * 100
+# For each subset size (1 to 12 items), test every possible subset of that size and keep the one with the lowest misclassification rate
+best_subset_by_size <- vector("list", length(items))
+best_misclass_by_size <- numeric(length(items))
+for (k in seq_along(items)) {
+  candidate_subsets <- combn(items, k, simplify = FALSE)
+  misclass_for_each <- sapply(candidate_subsets, misclassification_rate)
+  best_subset_by_size[[k]] <- candidate_subsets[[which.min(misclass_for_each)]]
+  best_misclass_by_size[k] <- min(misclass_for_each)
+}
+smallest_k_under_1pct <- min(which(best_misclass_by_size < 1))
+selected_items <- best_subset_by_size[[smallest_k_under_1pct]]
+```
+
+The smallest subset size that gets below 1% misclassification is **`r smallest_k_under_1pct` items**: **`r paste(selected_items, collapse = ", ")`**, with a misclassification rate of **`r pct(best_misclass_by_size[smallest_k_under_1pct])`%**.
+
+## Candidate 4-item subsets (Table 3)
+
+All of the four-item subsets that keep misclassification below 1% turn out to share the same first three items (Interrupt, Worry, Angry). This section checks that, and compares the different choices for the fourth item.
+
+```{r candidate-subsets}
+core_three <- c("Interrupt", "Worry", "Angry")
+all_four_item_subsets <- combn(items, 4, simplify = FALSE)
+four_item_results <- tibble(
+  subset = all_four_item_subsets,
+  misclass = sapply(all_four_item_subsets, misclassification_rate),
+  specificity = sapply(all_four_item_subsets, specificity_rate),
+  n_misclass = sapply(all_four_item_subsets, function(s) sum(qualifies(s) & !ntm)),
+  n_unnecessary_full_modules = sapply(all_four_item_subsets, function(s) sum(!qualifies(s) & ntm))
+)
+candidates_under_1pct <- four_item_results %>% filter(misclass < 1)
+# Confirm every qualifying candidate includes the same core three items
+stopifnot(all(sapply(candidates_under_1pct$subset, function(s) all(core_three %in% s))))
+table3_candidates <- candidates_under_1pct %>%
+  mutate(`Fourth item` = sapply(subset, function(s) setdiff(s, core_three))) %>%
+  arrange(misclass) %>%
+  transmute(
+    `Fourth item`,
+    `Misclassification %` = round(misclass, 2),
+    `Misclassified, n` = n_misclass,
+    `Difference from best, misclassified n` = n_misclass - min(n_misclass),
+    `Specificity %` = round(specificity, 2),
+    `Unnecessary full modules, n` = n_unnecessary_full_modules,
+    `Difference from best, unnecessary modules n` = n_unnecessary_full_modules - min(n_unnecessary_full_modules)
+  )
+clothes_unnecessary <- table3_candidates %>% filter(`Fourth item` == "Clothes") %>% pull(`Unnecessary full modules, n`)
+plans_unnecessary <- table3_candidates %>% filter(`Fourth item` == "Plans") %>% pull(`Unnecessary full modules, n`)
+plans_vs_clothes_diff <- clothes_unnecessary - plans_unnecessary
+table3_candidates %>%
+  kable(digits = 2, caption = "Table 3. Candidate four-item subsets (Interrupt, Worry, Angry, plus a fourth item), among those with misclassification below 1%.") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"), full_width = FALSE)
+```
+
+**Plans** is the fourth item: it has the lowest misclassification rate (0.80%; Clothes also rounds to 0.80% but misclassifies 5 more respondents) and avoids `r plans_vs_clothes_diff` more unnecessary full modules than Clothes.
+
+## Figure 1. Misclassification as items are added
+
+```{r figure1-exhaustive-path, fig.width=10, fig.height=5.6, out.width="100%"}
+fig1_data <- tibble(
+  k = seq_along(items),
+  misclass = best_misclass_by_size,
+  item_added = sapply(seq_along(items), function(k) {
+    if (k == 1) best_subset_by_size[[1]] else setdiff(best_subset_by_size[[k]], best_subset_by_size[[k - 1]])
+  })
+) %>%
+  mutate(reduction_from_previous = c(NA, -diff(misclass)))
+fig1_manual <- tibble(k = c(2, 3), lab_x = c(2.12, 3.12), lab_y = c(3.35, 1.70),
+                      num_x = c(1.87, 2.87), num_y = c(3.03, 1.36)) %>%
+  left_join(fig1_data, by = "k")
+fig1_auto <- filter(fig1_data, !k %in% fig1_manual$k)
+figure1 <- ggplot(fig1_data, aes(k, misclass)) +
+  geom_hline(yintercept = 1, linetype = "dashed", colour = "#B0524F", linewidth = 0.45) +
+  annotate("text", x = max(fig1_data$k), y = 1, label = "1% threshold",
+           hjust = 1, vjust = -0.6, size = 3.1, colour = "#B0524F") +
+  geom_line(colour = "#1F78B4", linewidth = 0.9) +
+  geom_point(colour = "#1F78B4", size = 2.4) +
+  geom_point(data = filter(fig1_data, k == smallest_k_under_1pct), colour = "#D95F02", size = 5) +
+  # Repelled labels keep item names off the steep early part of the line
+  geom_text_repel(data = fig1_auto, aes(label = item_added), size = 3.1, colour = "grey30",
+                   nudge_y = 0.4, direction = "y", segment.color = "grey75",
+                   segment.size = 0.3, min.segment.length = 0, box.padding = 0.25,
+                   point.padding = 0.15, max.overlaps = Inf, seed = 42) +
+  geom_text(data = filter(fig1_auto, !is.na(reduction_from_previous)),
+            aes(label = sprintf("\u2212%.2f", reduction_from_previous)), vjust = 2.1, size = 2.7, colour = "#8a8a86") +
+  geom_text(data = fig1_manual, aes(x = lab_x, y = lab_y, label = item_added),
+            hjust = 0, size = 3.1, colour = "grey30") +
+  geom_text(data = fig1_manual, aes(x = num_x, y = num_y, label = sprintf("\u2212%.2f", reduction_from_previous)),
+            hjust = 1, size = 2.7, colour = "#8a8a86") +
+  geom_text(data = filter(fig1_data, k == smallest_k_under_1pct), aes(label = sprintf("%.2f%%", misclass)),
+            hjust = 1.35, vjust = 1.3, size = 3.6, fontface = "bold", colour = "#D95F02") +
+  scale_x_continuous(breaks = seq_along(items), expand = expansion(mult = c(0.06, 0.04))) +
+  scale_y_continuous(breaks = seq(0, 8, by = 1), limits = c(-0.6, 8.3)) +
+  labs(x = "Number of items in the skip pattern",
+       y = "Cumulative misclassification rate\n(% of total sample, weighted)") +
+  theme_minimal(base_size = 11, base_family = "serif") +
+  theme(panel.grid.minor = element_blank())
+ggsave("output/figures/Fig1.tif", figure1, width = 7.5, height = 4.2, dpi = 300, device = "tiff", compression = "lzw", bg = "white")
+figure1
+```
+
+*Figure 1 caption:* Cumulative misclassification rate as IWISE items are added sequentially to the skip pattern. Item labels name the item added and the gray values give the additional reduction in misclassification rate from adding that item. The dashed line marks the 1% threshold; the orange point shows the final misclassification rate (0.80%).
+
+## Figure 5. Selected skip pattern vs. the IWISE-4 items
+
+```{r figure5-vs-iwise4, fig.width=7, fig.height=5.2, out.width="100%"}
+iwise4_items <- c("Worry", "Plans", "Hands", "Drink")
+selected_path <- tibble(
+  k = 1:4,
+  misclass = sapply(1:4, function(k) misclassification_rate(selected_items[1:k])),
+  label = selected_items,
+  series = "Selected skip pattern"
+)
+iwise4_path <- tibble(
+  k = 1:4,
+  misclass = sapply(1:4, function(k) misclassification_rate(iwise4_items[1:k])),
+  label = iwise4_items,
+  series = "IWISE-4 items"
+)
+figure5_data <- bind_rows(selected_path, iwise4_path)
+series_colors <- c("Selected skip pattern" = "#1F78B4", "IWISE-4 items" = "#B0524F")
+fig5_manual <- bind_rows(
+  selected_path %>% filter(k == 1) %>% mutate(lx = k - 0.07, ly = misclass, hj = 1, lab_col = "grey35"),
+  iwise4_path %>% filter(k == 2) %>% mutate(lx = k + 0.07, ly = misclass + 0.35, hj = 0, lab_col = "#8A4340")
+)
+figure5 <- ggplot(figure5_data, aes(k, misclass, colour = series)) +
+  geom_hline(yintercept = 1, linetype = "dashed", colour = "grey60", linewidth = 0.4) +
+  annotate("text", x = Inf, y = 1, label = "1% threshold", hjust = 1.02, vjust = -0.6, size = 3, colour = "grey45") +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 2) +
+  geom_text_repel(data = filter(selected_path, k != 1), aes(label = label), size = 3, colour = "grey35",
+                   nudge_y = -0.5, direction = "y", segment.color = "grey75", segment.size = 0.3,
+                   min.segment.length = 0, box.padding = 0.25, point.padding = 0.15,
+                   max.overlaps = Inf, seed = 42, show.legend = FALSE) +
+  geom_text_repel(data = filter(iwise4_path, k != 2), aes(label = label), size = 3, colour = "#8A4340",
+                   nudge_y = 0.5, direction = "y", segment.color = "grey75", segment.size = 0.3,
+                   min.segment.length = 0, box.padding = 0.25, point.padding = 0.15,
+                   max.overlaps = Inf, seed = 42, show.legend = FALSE) +
+  geom_text(data = fig5_manual, aes(x = lx, y = ly, label = label, hjust = hj),
+            colour = fig5_manual$lab_col, size = 3, show.legend = FALSE) +
+  geom_point(data = filter(figure5_data, k == 4), size = 4.5, show.legend = FALSE) +
+  geom_text(data = filter(figure5_data, k == 4), aes(label = sprintf("%.2f%%", misclass)),
+            hjust = -0.3, fontface = "bold", size = 3.8, show.legend = FALSE) +
+  scale_colour_manual(values = series_colors, name = NULL) +
+  scale_x_continuous(breaks = 1:4, limits = c(0.6, 4.5)) +
+  scale_y_continuous(breaks = seq(0, 10, by = 1), limits = c(0, 10.2), expand = expansion(mult = c(0.01, 0.02))) +
+  labs(x = "Number of items",
+       y = "Misclassification rate\n(% of total sample, weighted)") +
+  theme_minimal(base_size = 11, base_family = "serif") +
+  theme(panel.grid.minor = element_blank(), legend.position = "top")
+ggsave("output/figures/Fig5.tif", figure5, width = 7, height = 5.2, dpi = 300, device = "tiff", compression = "lzw", bg = "white")
+figure5
+```
+
+*Figure 5 caption:* Cumulative misclassification rate as items are added for the selected skip pattern (Interrupt, Worry, Angry, Plans) and for the IWISE-4 items (Worry, Plans, Hands, Drink) used as skip criteria. The dashed line marks the 1% threshold.
+
+# Robustness Checks
+
+Same analysis, done different ways, to see how stable the item selection and its performance are.
+
+## Check 1: Country-level misclassification vs. prevalence and skip rate
+
+Does country-level misclassification track prevalence or skip rate? If not, the skip pattern performs about the same everywhere.
+
+```{r country-level-regressions}
+country_level <- base_data %>%
+  group_by(Country, Region) %>%
+  summarise(
+    total_wgt = sum(wgt),
+    insecure_wgt = sum(wgt[IWISE_Total > 2]),
+    misclass_wgt = sum(wgt[misclassified]),
+    skip_wgt = sum(wgt[skip_condition]),
+    skip_rate_unweighted = mean(skip_condition) * 100,
+    .groups = "drop"
+  ) %>%
+  mutate(
+    prevalence_pct = insecure_wgt / total_wgt * 100,
+    misclass_pct = misclass_wgt / total_wgt * 100,
+    skip_rate_pct = skip_wgt / total_wgt * 100
+  )
+model_prevalence <- lm(misclass_pct ~ prevalence_pct, data = country_level)
+model_skiprate <- lm(misclass_pct ~ skip_rate_pct, data = country_level)
+```
+
+## Figure 2. Misclassification rate by region
+
+```{r figure2-misclass-by-region, fig.width=8, fig.height=5, out.width="100%"}
+pooled_misclass_pct <- misclassification_rate(skip_vars)
+region_short <- c(
+  "Asia" = "Asia",
+  "Europe, Northern America, and Australia" = "Europe,\nNorthern America,\nand Australia",
+  "Latin America and the Caribbean" = "Latin America and\nthe Caribbean",
+  "Middle East and North Africa" = "Middle East\nand North Africa",
+  "Sub-Saharan Africa" = "Sub-Saharan Africa"
+)
+n_by_region <- country_level %>% count(Region)
+region_labels <- setNames(paste0(region_short[n_by_region$Region], "\n(n = ", n_by_region$n, ")"), n_by_region$Region)
+# Label only outliers (1.5 x IQR within each region)
+outliers_df <- country_level %>%
+  group_by(Region) %>%
+  mutate(q1 = quantile(misclass_pct, 0.25), q3 = quantile(misclass_pct, 0.75),
+         iqr = q3 - q1, lo = q1 - 1.5 * iqr, hi = q3 + 1.5 * iqr) %>%
+  ungroup() %>%
+  filter(misclass_pct < lo | misclass_pct > hi) %>%
+  mutate(Country = as.character(Country))
+set.seed(42)
+fig2_data <- country_level %>%
+  mutate(Region = factor(Region, levels = sort(unique(Region))),
+         x_jit = as.numeric(Region) + runif(n(), -0.13, 0.13))
+fig2_outliers <- fig2_data %>%
+  filter(as.character(Country) %in% outliers_df$Country) %>%
+  mutate(Country = as.character(Country))
+figure2 <- ggplot(fig2_data, aes(x = Region, y = misclass_pct)) +
+  geom_hline(yintercept = pooled_misclass_pct, linetype = "dashed", colour = "grey35", linewidth = 0.45) +
+  geom_boxplot(aes(fill = Region), outlier.shape = NA, alpha = 0.3, colour = "grey25", linewidth = 0.4, width = 0.6) +
+  geom_point(aes(x = x_jit, shape = Region, fill = Region, colour = Region), size = 2, stroke = 0.4) +
+  annotate("text", x = nlevels(fig2_data$Region) + 0.45, y = pooled_misclass_pct,
+           label = sprintf("Global\n%.2f%%", pooled_misclass_pct),
+           hjust = 0, vjust = 0.5, size = 3, colour = "grey25", lineheight = 0.9) +
+  geom_text_repel(data = fig2_outliers, aes(x = x_jit, label = Country), fontface = "italic",
+                  size = 3, colour = "grey25", nudge_x = 0.3, direction = "y",
+                  segment.color = "grey55", segment.size = 0.3, min.segment.length = 0, seed = 42) +
+  scale_shape_manual(values = region_shapes, guide = "none") +
+  scale_fill_manual(values = region_fill, guide = "none") +
+  scale_colour_manual(values = region_outline, guide = "none") +
+  scale_x_discrete(labels = region_labels, expand = expansion(add = c(0.6, 0.95))) +
+  scale_y_continuous(breaks = seq(0, 3.5, by = 0.5), expand = expansion(mult = c(0.03, 0.06))) +
+  labs(x = NULL, y = "Misclassification rate\n(% of country sample, weighted)") +
+  theme_minimal(base_size = 11, base_family = "serif") +
+  theme(panel.grid.minor = element_blank(),
+        panel.grid.major.x = element_blank(),
+        axis.text.x = element_text(lineheight = 0.95, colour = "grey20"),
+        axis.line.y = element_line(colour = "grey60", linewidth = 0.3),
+        axis.ticks.y = element_line(colour = "grey60", linewidth = 0.3))
+ggsave("output/figures/Fig2.tif", figure2, width = 7.5, height = 4.69, dpi = 300, device = "tiff", compression = "lzw", bg = "white")
+figure2
+```
+
+*Figure 2 caption:* Country-level misclassification rates under the four-item skip pattern, by region. Each point is a country survey; boxes show the median and interquartile range, and the dashed line marks the pooled misclassification rate (0.80%).
+
+
+Misclassification rate vs. prevalence: slope = `r fmt_num(coef(model_prevalence)[2], 4)` (95% CI `r fmt_num(confint(model_prevalence)[2,1], 4)` to `r fmt_num(confint(model_prevalence)[2,2], 4)`), R² = `r fmt_num(summary(model_prevalence)$r.squared, 3)`.
+
+Misclassification rate vs. skip rate: slope = `r fmt_num(coef(model_skiprate)[2], 4)` (95% CI `r fmt_num(confint(model_skiprate)[2,1], 4)` to `r fmt_num(confint(model_skiprate)[2,2], 4)`), R² = `r fmt_num(summary(model_skiprate)$r.squared, 3)`.
+
+## Figure 3. Skip rate and time saved by prevalence
+
+```{r figure3-skiprate-vs-prevalence, fig.width=8, fig.height=5.5, out.width="100%"}
+# x-axis: prevalence of water insecurity (weighted); y-axis: skip rate (unweighted, like Table 5), so the right-hand time-saved axis is an exact rescaling
+model_fig3 <- lm(skip_rate_unweighted ~ prevalence_pct, data = country_level)
+# hours saved per 1,000 modules administered, per 1 percentage-point of skip rate
+time_saved_1000_factor <- 1000 * SAVED_PER_TRIGGER_S / 3600 / 100
+figure3 <- ggplot(country_level, aes(x = prevalence_pct, y = skip_rate_unweighted)) +
+  geom_smooth(method = "lm", se = TRUE, colour = "grey30", fill = "grey80", linewidth = 0.7) +
+  geom_point(aes(colour = Region, shape = Region, fill = Region), size = 2.6, alpha = 0.9, stroke = 0.6) +
+  region_legend +
+  scale_x_continuous(name = "Prevalence of water insecurity (weighted)",
+                      labels = scales::label_percent(scale = 1), limits = c(0, 100)) +
+  scale_y_continuous(
+    name = "Skip rate (unweighted)",
+    breaks = seq(0, 100, 25),
+    labels = scales::label_percent(scale = 1), limits = c(0, 100),
+    sec.axis = sec_axis(~ . * time_saved_1000_factor,
+                         name = "Time saved per 1,000 modules (hours)",
+                         breaks = seq(0, 100, 25) * time_saved_1000_factor,
+                         labels = scales::label_number(accuracy = 1))
+  ) +
+  theme_minimal(base_size = 11, base_family = "serif") +
+  theme(panel.grid.minor = element_blank(),
+        legend.position = "bottom",
+        legend.title = element_blank(),
+        legend.text = element_text(size = 8.5),
+        legend.key.spacing.x = unit(8, "pt"),
+        plot.margin = margin(5.5, 12, 5.5, 5.5))
+ggsave("output/figures/Fig3.tif", figure3, width = 7.5, height = 5.16, dpi = 300, device = "tiff", compression = "lzw", bg = "white")
+figure3
+```
+
+R² = `r round(summary(model_fig3)$r.squared, 2)`, matches the manuscript (0.96).
+
+*Figure 3 caption:* Country-level skip rate (percentage of respondents who met the skip criteria) by the prevalence of water insecurity, with a fitted linear trend. The right axis shows the corresponding hours saved per 1,000 modules.
+
+## Figure 4. Misclassification rate by prevalence and by skip rate
+
+```{r figure4-country-regressions, fig.width=10, fig.height=5, out.width="100%"}
+fig4_label <- geom_text_repel(data = filter(country_level, misclass_pct > 2), aes(label = Country),
+                              size = 3, nudge_x = 6, segment.size = 0.3, seed = 42)
+fig4_panel <- function(xvar, xlab) {
+  ggplot(country_level, aes(x = .data[[xvar]], y = misclass_pct)) +
+    geom_smooth(method = "lm", se = TRUE, colour = "grey25", fill = "grey80", linewidth = 0.6, alpha = 0.5) +
+    geom_point(aes(shape = Region, fill = Region, colour = Region), size = 2, stroke = 0.4) +
+    fig4_label +
+    region_legend +
+    labs(x = xlab, y = "Misclassification rate (%, weighted)") +
+    theme_minimal(base_size = 10, base_family = "serif")
+}
+p_prevalence <- fig4_panel("prevalence_pct", "Prevalence of water insecurity (%, weighted)")
+p_skiprate <- fig4_panel("skip_rate_pct", "Skip rate (%, weighted)")
+figure4 <- (p_prevalence | p_skiprate) +
+  plot_layout(guides = "collect") + plot_annotation(tag_levels = "A") &
+  theme(legend.position = "bottom", legend.title = element_blank(),
+        legend.text = element_text(size = 8.5), legend.key.spacing.x = unit(8, "pt"),
+        plot.tag = element_text(face = "bold", size = 12))
+ggsave("output/figures/Fig4.tif", figure4, width = 7.5, height = 4.2, dpi = 300, device = "tiff", compression = "lzw", bg = "white")
+figure4
+```
+
+*Figure 4 caption:* Country-level misclassification rate by the prevalence of at least low water insecurity (A) and by the skip rate (B), with fitted linear regression lines.
+
+## Check 2: Leave-one-country-out
+
+Reruns the full item search 77 times, leaving out one country survey each time, to see if any single country drives which items get picked.
+
+Slow: reruns the full item search once per country survey, about 2–3 minutes. No caching, so it always reflects the current data.
+
+```{r leave-one-country-out}
+countries <- sort(unique(as.character(base_data$Country)))
+loco_selected_items <- list()
+loco_misclass <- c()
+loco_k <- c()
+for (left_out in countries) {
+  keep <- base_data$Country != left_out
+  never_sub <- never_matrix[keep, ]
+  wgt_sub <- base_data$wgt[keep]
+  wi_sub <- base_data$IWISE_Total[keep] > 2
+  # Same search as the Item Selection section: smallest subset size with misclassification below 1%, lowest misclassification at that size
+  for (k in seq_along(items)) {
+    candidate_subsets <- combn(items, k, simplify = FALSE)
+    misclass_for_each <- sapply(candidate_subsets, function(s) {
+      qualifies <- rowSums(never_sub[, s, drop = FALSE]) == length(s)
+      sum(wgt_sub[qualifies & wi_sub]) / sum(wgt_sub) * 100
+    })
+    if (min(misclass_for_each) < 1) break
+  }
+  loco_selected_items[[left_out]] <- candidate_subsets[[which.min(misclass_for_each)]]
+  loco_misclass[left_out] <- min(misclass_for_each)
+  loco_k[left_out] <- k
+}
+loco_fourth_items <- sapply(loco_selected_items, function(s) setdiff(s, core_three))
+loco_always_included <- Reduce(intersect, loco_selected_items)
+```
+
+Every one of the 77 runs selected a four-item subset (`r sum(loco_k == 4)` of 77) that included `r paste(loco_always_included, collapse = ", ")`, with misclassification ranging from `r pct(min(loco_misclass))`% to `r pct(max(loco_misclass))`%. The fourth item was Plans in `r sum(loco_fourth_items == "Plans")` of 77 runs (`r pct(mean(loco_fourth_items == "Plans") * 100)`%) and Clothes in `r sum(loco_fourth_items == "Clothes")` of 77 runs (`r pct(mean(loco_fourth_items == "Clothes") * 100)`%).
+
+## Check 3: Item selection without survey weights
+
+Same item search, unweighted counts instead of survey weights. Do the same items get picked?
+
+```{r unweighted-reselection}
+unweighted_misclass_rate <- function(item_set) mean(qualifies(item_set) & !ntm) * 100
+unweighted_specificity_rate <- function(item_set) sum(qualifies(item_set) & ntm) / sum(ntm) * 100
+# Same search as the Item Selection section, using unweighted rates
+for (k in seq_along(items)) {
+  candidate_subsets <- combn(items, k, simplify = FALSE)
+  misclass_for_each <- sapply(candidate_subsets, unweighted_misclass_rate)
+  if (min(misclass_for_each) < 1) break
+}
+best_unweighted_subset <- candidate_subsets[[which.min(misclass_for_each)]]
+best_unweighted_misclass <- min(misclass_for_each)
+unweighted_specificity <- unweighted_specificity_rate(best_unweighted_subset)
+```
+
+Without survey weights, the selected subset is still `r paste(best_unweighted_subset, collapse = ", ")`, with misclassification `r pct(best_unweighted_misclass)`% (unweighted) vs. `r pct(misclassification_rate(skip_vars))`% (weighted), and specificity `r pct(unweighted_specificity)`% (unweighted) vs. `r pct(specificity_rate(skip_vars))`% (weighted).
+
+## Check 4: Survey weight and misclassification
+
+Does a respondent's survey weight predict being misclassified?
+
+```{r survey-weight-bias}
+options(survey.lonely.psu = "adjust") # some strata have only one PSU
+# Strata and PSU codes repeat across countries, so make them unique within each country
+weight_bias_data <- base_data %>%
+  mutate(strata_c = paste(Country, strata), psu_c = paste(strata_c, psu))
+weight_bias_design <- svydesign(ids = ~psu_c, strata = ~strata_c, weights = ~wgt, data = weight_bias_data)
+weight_bias_model <- svyglm(misclassified ~ wgt + Country, design = weight_bias_design, family = quasibinomial())
+weight_bias_or <- exp(coef(weight_bias_model)["wgt"])
+weight_bias_ci <- exp(confint(weight_bias_model)["wgt", ])
+weight_bias_pvalue <- summary(weight_bias_model)$coefficients["wgt", 4]
+```
+
+Survey-weighted logistic regression of misclassification on the survey weight, with country fixed effects and strata and PSUs nested within country: OR = `r fmt_num(weight_bias_or, 2)` (95% CI `r fmt_num(weight_bias_ci[1], 2)`–`r fmt_num(weight_bias_ci[2], 2)`), p = `r fmt_num(weight_bias_pvalue, 2)`.
+
+# Tables
+
+## Table 3. Candidate four-item subsets
+
+Built above as `table3_candidates` (subsets under 1%, all sharing Interrupt/Worry/Angry). Reused as-is and exported as the Table 3 sheet of Manuscript_Tables.xlsx.
+
+## Table 4. Misclassification and category shifts by region
+
+```{r table4-build}
+# Change in a category's weighted share (percentage points) when the skip pattern is applied
+category_shift <- function(wgt, skip_cat, observed_cat, cat) (sum(wgt[skip_cat == cat]) - sum(wgt[observed_cat == cat])) / sum(wgt) * 100
+fmt_sig <- function(x) paste0(ifelse(x > 0, "+", ""), fmt_num(x, 2)) # signed, with a true minus sign
+fmt_med <- function(x) sprintf("%s (%s to %s)", fmt_sig(median(x)), fmt_num(quantile(x, .25), 2), fmt_num(quantile(x, .75), 2))
+fmt_np <- function(n, p) sprintf("%s (%.2f)", format(n, big.mark = ",", trim = TRUE), p)
+# Full modules avoided (n and %) are unweighted, as in the manuscript footnote; misclassification % and category shifts are weighted
+category_change_by_country <- base_data %>%
+  group_by(Region, Country) %>%
+  summarise(
+    ntm = category_shift(wgt, SkipLogic_Category, IWISE_Category, "No-to-Marginal"),
+    low = category_shift(wgt, SkipLogic_Category, IWISE_Category, "Low"),
+    mod = category_shift(wgt, SkipLogic_Category, IWISE_Category, "Moderate"),
+    hi = category_shift(wgt, SkipLogic_Category, IWISE_Category, "High"),
+    .groups = "drop"
+  )
+# One Table 4 row. Category shifts are pooled for Global (no cc given), or the median and IQR across country surveys for a region (cc = that region's rows of category_change_by_country)
+region_row <- function(d, label, cc = NULL) {
+  if (is.null(cc)) {
+    shifts <- sapply(c("No-to-Marginal", "Low", "Moderate", "High"), function(cat) fmt_sig(category_shift(d$wgt, d$SkipLogic_Category, d$IWISE_Category, cat)))
+  } else {
+    shifts <- c(fmt_med(cc$ntm), fmt_med(cc$low), fmt_med(cc$mod), fmt_med(cc$hi))
+  }
+  tibble(
+    Region = label,
+    `Country surveys (n)` = n_distinct(d$Country),
+    `Respondents (n)` = nrow(d),
+    `Full modules avoided, n (%)` = fmt_np(sum(d$skip_condition), mean(d$skip_condition) * 100),
+    `Misclassified, n (%)` = fmt_np(sum(d$misclassified), sum(d$wgt[d$misclassified]) / sum(d$wgt) * 100),
+    `No-to-marginal` = shifts[1],
+    Low = shifts[2],
+    Moderate = shifts[3],
+    High = shifts[4]
+  )
+}
+table4 <- bind_rows(
+  region_row(base_data, "Global (pooled)"),
+  lapply(sort(unique(as.character(base_data$Region))), function(r) {
+    region_row(base_data %>% filter(Region == r), r, category_change_by_country %>% filter(Region == r))
+  })
+)
+kable(table4, caption = "Table 4. Full IWISE modules avoided and misclassifications under the four-item skip pattern, by region.") %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"))
+```
+
+## Table 5. Time savings by region
+
+```{r time-savings-build}
+# Unweighted: administration time comes from the interviews actually conducted (misclassification stays weighted)
+time_savings_by_country <- base_data %>%
+  group_by(Region, Country) %>%
+  summarise(n_complete = n(), n_triggered = sum(skip_condition), .groups = "drop") %>%
+  mutate(
+    without_skip_h = n_complete * FULL_TIME_S / 3600,
+    time_saved_h = n_triggered * SAVED_PER_TRIGGER_S / 3600,
+    time_saved_pct = time_saved_h / without_skip_h * 100
+  )
+time_savings_by_region <- function(d, label) {
+  n_complete <- sum(d$n_complete)
+  n_triggered <- sum(d$n_triggered)
+  without_h <- n_complete * FULL_TIME_S / 3600
+  saved_h <- n_triggered * SAVED_PER_TRIGGER_S / 3600
+  misclass_pct <- base_data %>% filter(Country %in% d$Country) %>%
+    summarise(m = sum(wgt[misclassified]) / sum(wgt) * 100) %>% pull(m)
+  least <- d %>% slice_min(time_saved_pct, n = 1, with_ties = FALSE)
+  most <- d %>% slice_max(time_saved_pct, n = 1, with_ties = FALSE)
+  tibble(
+    Region = label,
+    `Misclassification rate (%)` = round(misclass_pct, 2),
+    `Without skip pattern (h)` = round(without_h, 1),
+    `With skip pattern (h)` = round(without_h - saved_h, 1),
+    `Time saved (h)` = round(saved_h, 1),
+    `Time saved (%)` = round(saved_h / without_h * 100, 2),
+    `Country with least time saved` = sprintf("%s (%.2f%%)", least$Country, least$time_saved_pct),
+    `Country with most time saved` = sprintf("%s (%.2f%%)", most$Country, most$time_saved_pct)
+  )
+}
+time_savings_table <- bind_rows(
+  time_savings_by_region(time_savings_by_country, "Global (pooled)"),
+  lapply(sort(unique(as.character(time_savings_by_country$Region))), function(r) {
+    time_savings_by_region(time_savings_by_country %>% filter(Region == r), r)
+  })
+)
+kable(time_savings_table, digits = c(NA, 2, 1, 1, 1, 2, NA, NA), format.args = list(big.mark = ","), caption = "Table 5. Administration time saved by the skip pattern, globally and by region.") %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"))
+```
+
+## Table A (S1 File). Country-level detail
+
+```{r sup-table1-build}
+wtd_quantile <- function(x, w, probs) {
+  ord <- order(x)
+  x <- x[ord]; w <- w[ord]
+  cum_w <- cumsum(w) / sum(w)
+  approx(cum_w, x, xout = probs, rule = 2)$y
+}
+n_sampled_by_country <- gwp_raw %>%
+  mutate(Country = rename_countries(as.character(as_factor(country)))) %>%
+  count(Country, YEAR_CALENDAR, name = "n_sampled")
+# Weighted score quantiles and category shares, plus unweighted counts, for any group of respondents
+summarise_group <- function(d) {
+  d %>% summarise(
+    n_complete = n(),
+    n_triggered = sum(skip_condition),
+    iwise_median = wtd_quantile(IWISE_Total, wgt, 0.5),
+    iwise_q1 = wtd_quantile(IWISE_Total, wgt, 0.25),
+    iwise_q3 = wtd_quantile(IWISE_Total, wgt, 0.75),
+    ntm = sum(wgt[IWISE_Category == "No-to-Marginal"]) / sum(wgt) * 100,
+    low = sum(wgt[IWISE_Category == "Low"]) / sum(wgt) * 100,
+    mod = sum(wgt[IWISE_Category == "Moderate"]) / sum(wgt) * 100,
+    hi = sum(wgt[IWISE_Category == "High"]) / sum(wgt) * 100,
+    .groups = "drop"
+  )
+}
+country_summary <- base_data %>%
+  mutate(Country_join = sub(" \\(\\d{4}\\)$", "", as.character(Country))) %>%
+  group_by(Country, Country_join, YEAR_CALENDAR, Region) %>%
+  summarise_group() %>%
+  left_join(n_sampled_by_country, by = c("Country_join" = "Country", "YEAR_CALENDAR")) %>%
+  arrange(Country, YEAR_CALENDAR) %>%
+  mutate(Country = as.character(Country), Region = as.character(Region))
+# Global (pooled) row computed from everyone at once, not averaged from the country rows
+global_summary <- base_data %>%
+  summarise_group() %>%
+  mutate(Country = "Global", Region = "Global", YEAR_CALENDAR = NA, n_sampled = sum(n_sampled_by_country$n_sampled))
+# Time saved is unweighted: average seconds saved per respondent, and that as a % of the 180-second full module
+sup_table1_numbers <- bind_rows(global_summary, country_summary) %>%
+  mutate(
+    n_complete_text = sprintf("%s (%.1f)", format(n_complete, big.mark = ",", trim = TRUE), n_complete / n_sampled * 100),
+    time_saved_text = sprintf("%.1f (%.1f)", n_triggered / n_complete * SAVED_PER_TRIGGER_S, n_triggered / n_complete * SAVED_PER_TRIGGER_S / FULL_TIME_S * 100)
+  )
+# Version shown in the knitted document
+sup_table1 <- sup_table1_numbers %>%
+  transmute(
+    Country, Region, `Survey year` = ifelse(is.na(YEAR_CALENDAR), "\u2013", as.character(YEAR_CALENDAR)),
+    `n sampled` = n_sampled,
+    `n (%) with complete IWISE data` = n_complete_text,
+    `Median (IQR) IWISE score` = sprintf("%.0f (%.0f\u2013%.0f)", iwise_median, iwise_q1, iwise_q3),
+    `No-to-marginal %` = sprintf("%.1f", ntm), `Low %` = sprintf("%.1f", low),
+    `Moderate %` = sprintf("%.1f", mod), `High %` = sprintf("%.1f", hi),
+    `Avg time savings per module (seconds, %)` = time_saved_text
+  )
+# Excel version: median, Q1, Q3, and category shares as separate numeric columns so they sort correctly in Excel
+sup_table1_excel <- sup_table1_numbers %>%
+  transmute(
+    Country, Region, `Survey year` = YEAR_CALENDAR,
+    `n sampled` = n_sampled,
+    `n (%) complete` = n_complete_text,
+    `IWISE median` = round(iwise_median, 0), `IWISE Q1` = round(iwise_q1, 0), `IWISE Q3` = round(iwise_q3, 0),
+    `No-to-marginal %` = round(ntm, 1), `Low %` = round(low, 1), `Moderate %` = round(mod, 1), `High %` = round(hi, 1),
+    `Avg time savings per module (seconds, %)` = time_saved_text
+  )
+caption_A <- "Table A. Sample size, completeness of IWISE data, median (IQR) IWISE score, prevalence of each water insecurity category, and estimated time saved under the four-item skip pattern, by country survey."
+kable(sup_table1, caption = caption_A) %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"))
+```
+
+## Table B (S1 File). Item endorsement rank by country
+
+```{r sup-table2-build}
+item_pct_by_country <- base_data %>%
+  group_by(Country) %>%
+  summarise(across(all_of(items), ~ sum(wgt[.x > 0]) / sum(wgt) * 100), .groups = "drop")
+# order the items by how commonly they are affirmed worldwide, highest first
+global_item_pct <- sapply(items, function(v) sum(base_data$wgt[base_data[[v]] > 0]) / sum(base_data$wgt) * 100)
+item_order <- names(sort(global_item_pct, decreasing = TRUE))
+# Within-country rank of each item (1 = most affirmed), shown as "rank (pct)" in each cell
+item_pct_matrix <- as.matrix(item_pct_by_country[, items])
+item_rank_numeric <- t(apply(item_pct_matrix, 1, function(pcts) rank(-pcts, ties.method = "min")))
+item_rank_matrix <- matrix(sprintf("%d (%.1f)", item_rank_numeric, item_pct_matrix), nrow = nrow(item_pct_matrix), dimnames = list(NULL, items))
+sup_table2 <- bind_cols(item_pct_by_country["Country"], as_tibble(item_rank_matrix)) %>%
+  select(Country, all_of(item_order))
+caption_B <- "Table B. Within-country rank of each IWISE item by the percentage of respondents who affirmed it (weighted percentage in parentheses)."
+kable(sup_table2, caption = caption_B) %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"))
+```
+
+## Table C (S1 File). Country-level accuracy, all weighted
+
+All columns weighted. Misclassification is a share of the whole sample and share missed is a share of the truly insecure, so both move with prevalence even when sensitivity doesn't.
+
+```{r sup-table3-build}
+sup_table3_raw <- base_data %>%
+  group_by(Country) %>%
+  summarise(
+    total_wgt = sum(wgt),
+    true_insecure_wgt = sum(wgt[IWISE_Total > 2]),
+    true_secure_wgt = sum(wgt[IWISE_Total <= 2]),
+    protocol_insecure_wgt = sum(wgt[SkipLogic_Category != "No-to-Marginal"]),
+    misclass_wgt = sum(wgt[misclassified]),
+    correctly_secure_wgt = sum(wgt[skip_condition & IWISE_Category == "No-to-Marginal"]),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Country = as.character(Country),
+    prevalence_pct = true_insecure_wgt / total_wgt * 100,
+    protocol_prevalence_pct = protocol_insecure_wgt / total_wgt * 100,
+    sensitivity_pct = (true_insecure_wgt - misclass_wgt) / true_insecure_wgt * 100,
+    specificity_pct = correctly_secure_wgt / true_secure_wgt * 100,
+    misclassification_pct = misclass_wgt / total_wgt * 100,
+    share_insecurity_missed_pct = misclass_wgt / true_insecure_wgt * 100
+  )
+# Kept numeric (rounded, not text) so the columns sort correctly in Excel
+sup_table3 <- sup_table3_raw %>%
+  arrange(Country) %>%
+  transmute(
+    Country,
+    `Sensitivity (%)` = round(sensitivity_pct, 2),
+    `Specificity (%)` = round(specificity_pct, 2),
+    `Misclassification (%)` = round(misclassification_pct, 2),
+    `Share of water insecurity missed (%)` = round(share_insecurity_missed_pct, 2),
+    `Prevalence (%)` = round(prevalence_pct, 2),
+    `Protocol prevalence (%)` = round(protocol_prevalence_pct, 2)
+  )
+# Misclassification = Prevalence - Protocol prevalence exactly, so no separate difference column; noted in the footnote instead
+caption_C <- "Table C. Country-level prevalence of water insecurity, prevalence assigned under the skip pattern, sensitivity, specificity, misclassification rate, and share of water insecurity missed, by country survey."
+kable(sup_table3, digits = 2, caption = caption_C) %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"))
+```
+
+*Footnote:* Misclassification (%) = Prevalence (%) − Protocol prevalence (%).
+
+
+## Export tables to Excel
+
+Writes two files: Manuscript_Tables.xlsx (Tables 3–5) and S1_File.xlsx (Tables A–C, the PLOS supporting-information file).
+
+```{r excel-export}
+style_header <- createStyle(textDecoration = "bold", halign = "center", valign = "center",
+                             wrapText = TRUE, border = "bottom", borderStyle = "medium",
+                             fgFill = "#F2F2F2")
+style_text <- createStyle(halign = "left", valign = "center", wrapText = TRUE)
+style_num <- createStyle(halign = "center", valign = "center", wrapText = TRUE)
+style_count <- createStyle(halign = "center", valign = "center", numFmt = "#,##0")
+# 2-decimal number format, for numeric columns that should sort as numbers in Excel (Table C)
+style_pct <- createStyle(halign = "center", valign = "center", numFmt = "0.00")
+style_pct1 <- createStyle(halign = "center", valign = "center", numFmt = "0.0")
+style_hours <- createStyle(halign = "center", valign = "center", numFmt = "#,##0.0")
+style_note_title <- createStyle(textDecoration = "bold", halign = "left", wrapText = FALSE)
+style_note <- createStyle(halign = "left", wrapText = FALSE)
+notes_supp1 <- c(caption_A,
+                 "(1) Scores and prevalence are weighted.",
+                 paste0("(2) Time saved is based on unweighted counts and assumes ", SEC_PER_ITEM, " seconds per item."),
+                 "(3) The Global row is pooled across all respondents.")
+notes_supp2 <- caption_B
+notes_supp3 <- c(caption_C,
+                 "(1) All values are weighted.",
+                 "(2) Misclassification rate = prevalence \u2212 protocol prevalence. Share of water insecurity missed = misclassification rate \u00f7 prevalence.")
+# Adds one formatted sheet; text_cols, count_cols, pct_cols, and pct1_cols pick each column's style (everything else gets the plain centered style)
+write_sheet <- function(wb, sheet, df, text_cols, count_cols = integer(0), pct_cols = integer(0), pct1_cols = integer(0), notes = character(0)) {
+  addWorksheet(wb, sheet)
+  writeData(wb, sheet, df, headerStyle = style_header)
+  body_rows <- 2:(nrow(df) + 1)
+  addStyle(wb, sheet, style_num, rows = body_rows, cols = seq_along(df), gridExpand = TRUE, stack = TRUE)
+  if (length(text_cols)) addStyle(wb, sheet, style_text, rows = body_rows, cols = text_cols, gridExpand = TRUE, stack = TRUE)
+  if (length(count_cols)) addStyle(wb, sheet, style_count, rows = body_rows, cols = count_cols, gridExpand = TRUE, stack = TRUE)
+  if (length(pct_cols)) addStyle(wb, sheet, style_pct, rows = body_rows, cols = pct_cols, gridExpand = TRUE, stack = TRUE)
+  if (length(pct1_cols)) addStyle(wb, sheet, style_pct1, rows = body_rows, cols = pct1_cols, gridExpand = TRUE, stack = TRUE)
+  if (length(notes)) {
+    col_w <- pmin(45, pmax(10, sapply(seq_along(df), function(j) max(nchar(c(names(df)[j], format(df[[j]]))), na.rm = TRUE)) + 2))
+    setColWidths(wb, sheet, cols = seq_along(df), widths = col_w)
+  } else {
+    setColWidths(wb, sheet, cols = seq_along(df), widths = "auto")
+  }
+  setRowHeights(wb, sheet, rows = 1, heights = 46)
+  if (length(notes)) {
+    note_row <- nrow(df) + 3
+    writeData(wb, sheet, notes, startRow = note_row, startCol = 1, colNames = FALSE)
+    addStyle(wb, sheet, style_note_title, rows = note_row, cols = 1)
+    if (length(notes) > 1) addStyle(wb, sheet, style_note, rows = (note_row + 1):(note_row + length(notes) - 1), cols = 1, gridExpand = TRUE)
+  }
+  wb
+}
+# Sheet names match the manuscript's table numbers
+t3_export <- table3_candidates %>%
+  transmute(
+    `Fourth item`,
+    `Misclassification rate (%)a` = `Misclassification %`,
+    `Misclassified (n)` = `Misclassified, n`,
+    `Misclassified, difference from best (n)b` = ifelse(`Difference from best, misclassified n` == 0, "\u2013", format(`Difference from best, misclassified n`)),
+    `Specificity (%)a` = `Specificity %`,
+    `Unnecessary full modules, difference from best (n)b` = ifelse(`Difference from best, unnecessary modules n` == 0, "\u2013",
+                                                                   format(`Difference from best, unnecessary modules n`))
+  )
+t4_export <- table4 %>%
+  rename(`No-to-marginala` = `No-to-marginal`, Lowa = Low, Moderatea = Moderate, Higha = High)
+t5_export <- time_savings_table
+wb <- createWorkbook()
+modifyBaseFont(wb, fontName = "Times New Roman")
+wb <- write_sheet(wb, "Table 3", t3_export, text_cols = 1, count_cols = 3, pct_cols = c(2, 5))
+wb <- write_sheet(wb, "Table 4", t4_export, text_cols = c(1, 4, 5, 6, 7, 8, 9), count_cols = c(2, 3))
+wb <- write_sheet(wb, "Table 5", t5_export, text_cols = c(1, 7, 8), pct_cols = c(2, 6))
+addStyle(wb, "Table 5", style_hours, rows = 2:(nrow(t5_export) + 1), cols = 3:5, gridExpand = TRUE, stack = TRUE)
+saveWorkbook(wb, "output/Manuscript_Tables.xlsx", overwrite = TRUE)
+# PLOS upload file: supplementary tables only
+wb_si <- createWorkbook()
+modifyBaseFont(wb_si, fontName = "Times New Roman")
+wb_si <- write_sheet(wb_si, "Table A", sup_table1_excel, text_cols = c(1, 2),
+                     count_cols = c(4, 6, 7, 8), pct1_cols = c(9, 10, 11, 12), notes = notes_supp1)
+wb_si <- write_sheet(wb_si, "Table B", sup_table2, text_cols = 1, notes = notes_supp2)
+wb_si <- write_sheet(wb_si, "Table C", sup_table3, text_cols = 1, pct_cols = 2:ncol(sup_table3), notes = notes_supp3)
+saveWorkbook(wb_si, "output/S1_File.xlsx", overwrite = TRUE)
+```
