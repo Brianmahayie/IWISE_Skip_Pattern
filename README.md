@@ -8,7 +8,7 @@ The code selects a skip pattern for the 12-item Individual Water InSecurity Expe
 
 Manuscript citation: [to be added on publication].
 
-Code citation: [Zenodo DOI to be added].
+Code citation: (https://doi.org/10.5281/zenodo.25394222).
 
 ## Contents
 
