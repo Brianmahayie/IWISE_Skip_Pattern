@@ -1,0 +1,13 @@
+# Licensed Gallup data: never commit
+*.dta
+
+# Generated outputs
+output/
+*.html
+*_cache/
+*_files/
+
+# R and RStudio
+.Rhistory
+.RData
+.Rproj.user/
